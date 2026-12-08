@@ -16,6 +16,9 @@ store, see scripts/build_store.py):
     uv run python scripts/train_combiner.py --quarters 2025Q4,2026Q1,2026Q2,2026Q3 --limit 600 \\
         --holdout 2026Q4 --holdout-limit 600    # model B: Q3's notes train the preview features, Q4 tests
     #   Q4 is unsealed and keeps growing; re-scoring later, add --fit-only --holdout-from-cache
+    uv run python scripts/train_combiner.py --quarters 2025Q4,2026Q1,2026Q2,2026Q3 --limit 600 \\
+        --quarter-limits 2026Q3=0 --holdout 2026Q4 --holdout-limit 0 --cv random
+                                                # every Q3 note, every Q4 event, 600 from the rest
     uv run modal volume put em-agent-store scripts/data/bundle /bundle --force   # ship it
 
 Steps
@@ -71,7 +74,7 @@ load_dotenv(ROOT / ".env")  # DEEPSEEK_API_KEY, EM_API_KEY, SEC_USER_AGENT, like
 import predict as P  # noqa: E402
 from predict import (  # noqa: E402
     FEATURE_NAMES, MAGNITUDE_KEYS, PREVIEW_DERIVED_FEATURES, PREVIEW_QUESTIONNAIRE_VERSION, QUESTIONNAIRE_VERSION,
-    AgentSettings, Combiner, feature_row, magnitude_inputs, option_stats_values,
+    STANDARD_FEATURE_NAMES, AgentSettings, Combiner, feature_row, magnitude_inputs, option_stats_values,
 )
 
 DATA = HERE / "data"
@@ -87,6 +90,11 @@ DEFAULT_LAMBDAS = (0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0)
 # option-statistics notebook's choice.
 DEFAULT_POWERS = (0.0, 0.25, 0.5, 0.75, 1.0)
 MIN_ROWS_FOR_CV = 40
+COMPRESSED_FEATURES = frozenset({
+    "revenue_surprise_pct", "revenue_surprise_z", "eps_surprise_px", "guidance_change_pct", "growth_accel_pp",
+    "abn_ret_5d", "abn_ret_20d", "abn_ret_60d", "earnings_yield", "rev_yoy", "skew_25d", "accruals",
+    "peer_mean_car", "sector_mean_car",
+})
 
 
 # ---------------------------------------------------------- official scoring ---
@@ -335,11 +343,13 @@ def _matrix(rows: list[dict], names: list[str]) -> np.ndarray:
                      for r in rows], dtype=float).reshape(len(rows), len(names))
 
 
-def choose_features(rows: list[dict], min_coverage: float) -> tuple[list[str], dict[str, float]]:
-    X = _matrix(rows, list(FEATURE_NAMES))
-    coverage = {n: float(np.mean(~np.isnan(X[:, j]))) for j, n in enumerate(FEATURE_NAMES)}
+def choose_features(rows: list[dict], min_coverage: float, *,
+                    extended: bool = False) -> tuple[list[str], dict[str, float]]:
+    names = FEATURE_NAMES if extended else STANDARD_FEATURE_NAMES
+    X = _matrix(rows, list(names))
+    coverage = {n: float(np.mean(~np.isnan(X[:, j]))) for j, n in enumerate(names)}
     keep = []
-    for j, n in enumerate(FEATURE_NAMES):
+    for j, n in enumerate(names):
         col = X[:, j][~np.isnan(X[:, j])]
         if coverage[n] >= min_coverage and len(col) >= 3 and float(np.std(col)) > 1e-9:
             keep.append(n)
@@ -405,7 +415,8 @@ def magnitude_factors(rows: list[dict], cfg: dict | None) -> np.ndarray:
 
 
 def fit(rows: list[dict], names: list[str], lam: float, *, power: float = 0.0, joint: bool = True,
-        scale_sd: float = 0.10, preview_version: str | None = None, meta: dict | None = None) -> Combiner:
+        scale_sd: float = 0.10, preview_version: str | None = None, meta: dict | None = None,
+        extended: bool = False) -> Combiner:
     """Ridge weights for the live formula  0.5 + scale * g * (z . w),  g = (m / m_ref) ** power.
 
     joint=True  fits the weights on the features multiplied by g, the quantity the live
@@ -416,6 +427,16 @@ def fit(rows: list[dict], names: list[str], lam: float, *, power: float = 0.0, j
                 cross-validation chooses. power = 0 means no scaling (g = 1).
     """
     X = _matrix(rows, names)
+    compression_scales = {}
+    if extended:
+        for j, name in enumerate(names):
+            if name not in COMPRESSED_FEATURES:
+                continue
+            observed = X[np.isfinite(X[:, j]), j]
+            if observed.size:
+                scale = max(float(np.quantile(np.abs(observed), 0.9)) / 3, 1e-5)
+                X[:, j] = np.arcsinh(X[:, j] / scale)
+                compression_scales[name] = scale
     Z, means, stds = _standardise(X)
     cfg = magnitude_config(rows, power) if power > 0 else None
     g = magnitude_factors(rows, cfg)
@@ -428,11 +449,13 @@ def fit(rows: list[dict], names: list[str], lam: float, *, power: float = 0.0, j
     scale = scale_sd / z_sd if z_sd > 1e-12 else 1.0
     return Combiner(tuple(names), tuple(map(float, means)), tuple(map(float, stds)), tuple(map(float, beta)),
                     scale=scale, center=0.5, magnitude=cfg,
-                    questionnaire_version=QUESTIONNAIRE_VERSION, preview_version=preview_version, meta=meta or {})
+                    questionnaire_version=QUESTIONNAIRE_VERSION, preview_version=preview_version,
+                    meta=meta or {}, compression_scales=compression_scales)
 
 
 def predict_rows(c: Combiner, rows: list[dict]) -> np.ndarray:
-    return np.array([c.predict(r["features"], r["mags"])[0] for r in rows], dtype=float)
+    return np.array([c.predict(r["features"], r["mags"], release_text=r.get("release_text", ""))[0]
+                     for r in rows], dtype=float)
 
 
 def score(pred: np.ndarray, rows: list[dict]) -> float | None:
@@ -461,18 +484,21 @@ def _cv_label(lam: float, power: float, joint: bool) -> str:
 
 
 def cross_validate(rows: list[dict], names: list[str], lambdas, seed: int, powers=DEFAULT_POWERS,
-                   mode: str = "quarter") -> dict:
+                   mode: str = "quarter", *, extended: bool = False,
+                   magnitude_fit: str = "auto") -> dict:
     """Held-out delta R^2 per fold for every (lambda, exponent, joint-or-after) setting."""
     folds = folds_for(rows, seed, mode=mode)
     table: dict[tuple[float, float, bool], list[float]] = defaultdict(list)
+    scaling_modes = {"auto": (True, False), "joint": (True,), "after": (False,)}[magnitude_fit]
     for label, train_i, test_i in folds:
         train, test = [rows[i] for i in train_i], [rows[i] for i in test_i]
         for power in powers:
             if power > 0 and magnitude_config(train, power) is None:
                 continue  # too few rows with any magnitude measure
-            for joint in ((True,) if not power else (True, False)):
+            for joint in ((True,) if not power else scaling_modes):
                 for lam in lambdas:
-                    d = score(predict_rows(fit(train, names, lam, power=power, joint=joint), test), test)
+                    model = fit(train, names, lam, power=power, joint=joint, extended=extended)
+                    d = score(predict_rows(model, test), test)
                     if d is not None:
                         table[(lam, power, joint)].append(d)
     n_folds = len(folds)
@@ -501,6 +527,18 @@ def sample_rows(rows: list[dict], quarter: str, limit: int, seed: int) -> list[d
     order = sorted(rows, key=lambda r: (r["event_id"], r["ticker"]))
     random.Random(f"{seed}|{quarter}").shuffle(order)
     return order[:limit]
+
+
+def parse_quarter_limits(text: str) -> dict[str, int]:
+    """"2026Q3=0,2025Q4=300" -> {"2026Q3": 0, "2025Q4": 300} (0 = every event of that quarter)."""
+    out: dict[str, int] = {}
+    for part in filter(None, (p.strip() for p in (text or "").split(","))):
+        quarter, sep, value = part.partition("=")
+        quarter = quarter.strip()
+        if not sep or not re.fullmatch(r"\d{4}Q[1-4]", quarter) or not value.strip().isdigit():
+            raise SystemExit(f"--quarter-limits: expected QUARTER=N like 2026Q3=0, got {part!r}")
+        out[quarter] = int(value)
+    return out
 
 
 def load_quarters(args) -> list[tuple[str, list[dict]]]:
@@ -670,6 +708,9 @@ def main(argv: list[str] | None = None, *, questionnaire_fn=None, preview_fn=Non
     ap.add_argument("--files", type=Path, nargs="*", help="local archive .jsonl.gz files instead of the API")
     ap.add_argument("--event-type", default="EARNINGS_RELEASE")
     ap.add_argument("--limit", type=int, default=0, help="events sampled per quarter (0 = all)")
+    ap.add_argument("--quarter-limits", default="",
+                    help="per-quarter overrides of --limit for training quarters, e.g. 2026Q3=0 "
+                         "(0 = all; the holdout quarter keeps --holdout-limit)")
     ap.add_argument("--holdout", help="a quarter kept out of fitting AND tuning, scored at the end, e.g. 2026Q3")
     ap.add_argument("--holdout-limit", type=int, default=None,
                     help="events sampled from the holdout quarter (default: --limit)")
@@ -681,6 +722,10 @@ def main(argv: list[str] | None = None, *, questionnaire_fn=None, preview_fn=Non
     ap.add_argument("--lambdas", default=",".join(map(str, DEFAULT_LAMBDAS)))
     ap.add_argument("--powers", default=",".join(map(str, DEFAULT_POWERS)),
                     help="magnitude exponents to try (0 = no scaling)")
+    ap.add_argument("--magnitude-fit", choices=("auto", "joint", "after"), default="auto",
+                    help="fit ridge with magnitude scaling, without it, or try both (default)")
+    ap.add_argument("--extended-features", action="store_true",
+                    help="include questionnaire interactions and log magnitude features, and compress outliers")
     ap.add_argument("--min-coverage", type=float, default=0.05, help="drop features present on fewer rows")
     ap.add_argument("--fit-only", action="store_true", help="never call the LLM or build context; use caches")
     ap.add_argument("--no-questionnaire", action="store_true", help="context features only")
@@ -711,6 +756,9 @@ def main(argv: list[str] | None = None, *, questionnaire_fn=None, preview_fn=Non
     # 1-2. archive and targets
     rows: list[dict] = []
     hold_limit = args.limit if args.holdout_limit is None else args.holdout_limit
+    quarter_limits = parse_quarter_limits(args.quarter_limits)
+    if args.holdout in quarter_limits:
+        sys.exit(f"--quarter-limits sets {args.holdout}, the holdout quarter: use --holdout-limit for it")
     if args.holdout_from_cache and not (args.holdout and use_q):
         sys.exit("--holdout-from-cache needs --holdout and the questionnaire")
     for quarter, records in load_quarters(args):
@@ -723,7 +771,8 @@ def main(argv: list[str] | None = None, *, questionnaire_fn=None, preview_fn=Non
             print(f"{quarter}: {len(q_rows)} of {len(everything)} trainable outcomes already have questionnaire "
                   "answers; scoring those  [HOLDOUT]")
         else:
-            q_rows = sample_rows(everything, quarter, hold_limit if is_hold else args.limit, args.seed)
+            limit = hold_limit if is_hold else quarter_limits.get(quarter, args.limit)
+            q_rows = sample_rows(everything, quarter, limit, args.seed)
             print(f"{quarter}: {len(q_rows)} trainable outcomes" + ("  [HOLDOUT]" if is_hold else ""))
         rows.extend(q_rows)
     if not [r for r in rows if r["quarter"] != args.holdout]:
@@ -765,7 +814,7 @@ def main(argv: list[str] | None = None, *, questionnaire_fn=None, preview_fn=Non
     # 4. fit (the holdout quarter, if any, is set aside until the very end)
     hold = [r for r in data if r["quarter"] == args.holdout]
     data = [r for r in data if r["quarter"] != args.holdout]
-    names, coverage = choose_features(data, args.min_coverage)
+    names, coverage = choose_features(data, args.min_coverage, extended=args.extended_features)
     if args.no_preview or not use_q:
         names = [n for n in names if not (n.startswith("p_") or n in PREVIEW_DERIVED_FEATURES or n == "has_preview")]
     lambdas = [float(x) for x in args.lambdas.split(",") if x.strip()]
@@ -773,7 +822,8 @@ def main(argv: list[str] | None = None, *, questionnaire_fn=None, preview_fn=Non
     print("\nreference points:")
     report_baselines(data)
     if len(data) >= MIN_ROWS_FOR_CV:
-        cv = cross_validate(data, names, lambdas, args.seed, powers, mode=args.cv)
+        cv = cross_validate(data, names, lambdas, args.seed, powers, mode=args.cv,
+                            extended=args.extended_features, magnitude_fit=args.magnitude_fit)
         print(f"\ncross-validation over {cv['folds']} (held-out delta R^2, mean over folds; "
               "p = magnitude exponent, 0 = no scaling):")
         for key, v in cv["table"].items():
@@ -788,16 +838,20 @@ def main(argv: list[str] | None = None, *, questionnaire_fn=None, preview_fn=Non
 
     meta = {"trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "quarters": sorted({r["quarter"] for r in data}), "n_rows": len(data),
+            "rows_per_quarter": {q: sum(1 for r in data if r["quarter"] == q) for q in sorted({r["quarter"] for r in data})},
             "model": settings.deepseek_model, "questionnaire_samples": settings.questionnaire_samples,
             "questionnaire_thinking": settings.questionnaire_thinking,
             "lambda": cv["lambda"], "cv": cv, "coverage": {n: round(coverage[n], 3) for n in names},
-            "dropped": sorted(set(FEATURE_NAMES) - set(names))}
+            "dropped": sorted(set(coverage) - set(names))}
+    if args.extended_features:
+        meta["extended_features"] = True
     meta["magnitude_power"], meta["magnitude_joint"] = cv["power"], cv["joint"]
     uses_preview = any(n.startswith("p_") or n in PREVIEW_DERIVED_FEATURES for n in names)
     meta["preview_version"] = PREVIEW_QUESTIONNAIRE_VERSION if uses_preview else None
     meta["n_preview_rows"] = n_prev
     combiner = fit(data, names, cv["lambda"], power=cv["power"], joint=cv["joint"], meta=meta,
-                   preview_version=PREVIEW_QUESTIONNAIRE_VERSION if uses_preview else None)
+                   preview_version=PREVIEW_QUESTIONNAIRE_VERSION if uses_preview else None,
+                   extended=args.extended_features)
 
     print("\nweights (per standard deviation; sorted by size):")
     for n, w in sorted(zip(combiner.features, combiner.weights), key=lambda t: -abs(t[1])):

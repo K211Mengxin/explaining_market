@@ -49,6 +49,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
@@ -2645,9 +2646,9 @@ def run_preview_questionnaire(materials: str, ticker: str, settings: AgentSettin
 # The weights come from a ridge regression of the realised percentile y on the
 # features with the surprise percentile partialled out per quarter, which is the
 # quantity the competition scores. Magnitude (implied move, past reaction size)
-# is not a linear feature: it carries no direction. It stretches a prediction
-# away from the centre instead, by (m / m_ref) ** power (the official
-# option-statistics notebook uses power 0.5). Training can fit the weights jointly
+# stretches a prediction away from the centre by (m / m_ref) ** power (the official
+# option-statistics notebook uses power 0.5). The extended feature set also lets
+# the ridge use log magnitudes as controls. Training can fit the weights jointly
 # with that scaling (features multiplied by the same factor) or stretch afterwards;
 # cross-validation picks which, and the exponent (0 = no scaling).
 # ============================================================================
@@ -2668,10 +2669,10 @@ DERIVED_FEATURES: tuple[str, ...] = (
 # Surprises vs the research note's estimates: the note's expected numbers (p1) paired
 # with the actual numbers the facts questionnaire copied (q4). Missing without a note.
 PREVIEW_DERIVED_FEATURES: tuple[str, ...] = ("revenue_surprise_pct", "revenue_surprise_z", "eps_surprise_px")
-FEATURE_NAMES: tuple[str, ...] = (tuple(f"q_{k}" for k in QUESTION_KEYS)
-                                  + tuple(f"p_{k}" for k in PREVIEW_QUESTION_KEYS)
-                                  + DERIVED_FEATURES + PREVIEW_DERIVED_FEATURES
-                                  + CONTEXT_FEATURES + ("has_preview",))
+STANDARD_FEATURE_NAMES: tuple[str, ...] = (tuple(f"q_{k}" for k in QUESTION_KEYS)
+                                           + tuple(f"p_{k}" for k in PREVIEW_QUESTION_KEYS)
+                                           + DERIVED_FEATURES + PREVIEW_DERIVED_FEATURES
+                                           + CONTEXT_FEATURES + ("has_preview",))
 
 MAX_REL_CHANGE = 0.5      # |new / previous - 1| beyond this is almost surely a units mix-up
 MAX_GROWTH_ACCEL = 0.75   # |growth acceleration| beyond 75 points: same (revenue copied as growth)
@@ -2681,6 +2682,9 @@ MIN_GROWTH_VOL = 0.01     # floor of the company scale, so a very steady company
 MAX_Z = 10.0
 # Unsigned size-of-reaction measures, in order of preference.
 MAGNITUDE_KEYS: tuple[str, ...] = ("implied_move", "own_mean_abs_car", "peer_mean_abs_car", "vol_60d")
+LOG_MAGNITUDE_FEATURES = MAGNITUDE_KEYS + ("implied_vol",)
+FEATURE_NAMES = (STANDARD_FEATURE_NAMES + tuple(f"p_overall_x_q_{k}" for k in QUESTION_KEYS)
+                 + tuple(f"log_{k}" for k in LOG_MAGNITUDE_FEATURES))
 
 
 def option_stats_values(bundle: object) -> dict[str, float | None]:
@@ -2765,6 +2769,15 @@ def feature_row(answers: dict | None, ctx_data: dict | None, options: dict | Non
     row["log_market_cap"] = math.log(mcap) if mcap and mcap > 0 else None
     row["skew_25d"] = _finite(options.get("skew_25d"))
     row["has_options"] = 1.0 if _finite(options.get("implied_move")) is not None else 0.0
+    overall = row["p_overall_vs_note"]
+    for key in QUESTION_KEYS:
+        score = row[f"q_{key}"]
+        row[f"p_overall_x_q_{key}"] = overall * score if overall is not None and score is not None else None
+    magnitude = magnitude_inputs(d, options)
+    magnitude["implied_vol"] = _finite(options.get("implied_vol"))
+    for key in LOG_MAGNITUDE_FEATURES:
+        value = magnitude[key]
+        row[f"log_{key}"] = math.log(value) if value is not None and value > 0 else None
     return row
 
 
@@ -2774,6 +2787,61 @@ def magnitude_inputs(ctx_data: dict | None, options: dict | None) -> dict[str, f
             "own_mean_abs_car": _finite(d.get("own_mean_abs_car")),
             "peer_mean_abs_car": _finite(d.get("peer_mean_abs_car")),
             "vol_60d": _finite(d.get("vol_60d"))}
+
+
+_RELEASE_NUMBER = re.compile(r"\$?-?\b\d+(?:[.,]\d+)*(?:%|x\b)?")
+RELEASE_WORD_PATTERN = r"(?u)\b[a-z][a-z-]{1,}\b"
+_RELEASE_WORD = re.compile(RELEASE_WORD_PATTERN)
+
+
+def release_text_document(bundle: object, ticker: str) -> str:
+    """Normalized earnings-call facts shared by the lexical trainer and live model."""
+    items = bundle.get("items") if isinstance(bundle, dict) else None
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or item.get("id") != FACTS_ID:
+            continue
+        facts = item.get("content")
+        if isinstance(facts, list):
+            lines = (anonymize(fact, ticker).lower() for fact in facts if isinstance(fact, str))
+            return "\n".join(_RELEASE_NUMBER.sub(
+                lambda m: " pctnum " if m.group().endswith("%") else " amountnum ", line) for line in lines)
+    return ""
+
+
+@dataclass(frozen=True)
+class ReleaseTextModel:
+    """Portable unigram TF-IDF and ridge weights. Live inference uses the standard library."""
+
+    terms: dict[str, tuple[float, float]]  # term -> (IDF, ridge coefficient)
+    mean: float
+    scale: float
+    blend_weight: float
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ReleaseTextModel:
+        mean, scale, blend = (float(data[k]) for k in ("mean", "scale", "blend_weight"))
+        if not (math.isfinite(mean) and math.isfinite(scale) and scale > 0 and 0 < blend <= 1):
+            raise ValueError("invalid release text model calibration")
+        terms = {term: (float(idf), float(weight)) for term, (idf, weight) in data["terms"].items()}
+        if not terms or any(not (math.isfinite(idf) and idf > 0 and math.isfinite(weight))
+                            for idf, weight in terms.values()):
+            raise ValueError("invalid release text model weights")
+        return cls(terms, mean, scale, blend)
+
+    def to_dict(self) -> dict:
+        return {"terms": self.terms, "mean": self.mean, "scale": self.scale, "blend_weight": self.blend_weight}
+
+    def predict(self, document: str) -> float | None:
+        squared_norm = weighted_sum = 0.0
+        for term, count in Counter(_RELEASE_WORD.findall(document)).items():
+            if term in self.terms:
+                idf, weight = self.terms[term]
+                value = (1 + math.log(count)) * idf
+                squared_norm += value ** 2
+                weighted_sum += value * weight
+        if squared_norm > 0:
+            return 0.5 + self.scale * (weighted_sum / math.sqrt(squared_norm) - self.mean)
+        return None
 
 
 @dataclass(frozen=True)
@@ -2788,6 +2856,8 @@ class Combiner:
     questionnaire_version: str = QUESTIONNAIRE_VERSION
     preview_version: str | None = None    # set when the combiner uses preview features
     meta: dict = field(default_factory=dict)
+    compression_scales: dict[str, float] = field(default_factory=dict)
+    release_text_model: ReleaseTextModel | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> Combiner:
@@ -2806,11 +2876,20 @@ class Combiner:
         mag = d.get("magnitude")
         if mag is not None and not (mag.get("base") in MAGNITUDE_KEYS and float(mag.get("ref", 0)) > 0):
             raise ValueError("combiner magnitude block is invalid")
+        scales = d.get("compression_scales", {})
+        if not isinstance(scales, dict) or any(
+            name not in names or (scale := _finite(value)) is None or scale <= 0 for name, value in scales.items()
+        ):
+            raise ValueError("combiner compression scales are invalid")
+        scales = {name: float(value) for name, value in scales.items()}
+        text_params = d.get("release_text_model")
+        text_model = ReleaseTextModel.from_dict(text_params) if text_params is not None else None
         return cls(names, means, stds, weights, float(d.get("scale", 1.0)), float(d.get("center", 0.5)),
-                   mag, d.get("questionnaire_version", ""), d.get("preview_version"), d.get("meta") or {})
+                   mag, d.get("questionnaire_version", ""), d.get("preview_version"), d.get("meta") or {},
+                   scales, text_model)
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "format": COMBINER_FORMAT,
             "questionnaire_version": self.questionnaire_version,
             "features": [{"name": n, "mean": m, "std": s, "weight": w}
@@ -2818,6 +2897,11 @@ class Combiner:
             "scale": self.scale, "center": self.center, "magnitude": self.magnitude,
             "preview_version": self.preview_version, "meta": self.meta,
         }
+        if self.compression_scales:
+            result["compression_scales"] = self.compression_scales
+        if self.release_text_model is not None:
+            result["release_text_model"] = self.release_text_model.to_dict()
+        return result
 
     def linear(self, row: dict[str, float | None]) -> tuple[float, int]:
         """Weighted sum of standardised features; a missing feature sits at its mean (adds 0)."""
@@ -2825,6 +2909,8 @@ class Combiner:
         for name, mean, std, w in zip(self.features, self.means, self.stds, self.weights):
             v = _finite(row.get(name))
             if v is not None:
+                if (scale := self.compression_scales.get(name)) is not None:
+                    v = math.asinh(v / scale)
                 z += w * (v - mean) / std
                 present += 1
         return z, present
@@ -2842,7 +2928,8 @@ class Combiner:
                 return v * r
         return None
 
-    def predict(self, row: dict[str, float | None], mags: dict[str, float | None] | None = None) -> tuple[float, dict]:
+    def predict(self, row: dict[str, float | None], mags: dict[str, float | None] | None = None,
+                *, release_text: str = "") -> tuple[float, dict]:
         z, present = self.linear(row)
         p = self.center + self.scale * z
         m = self.magnitude_of(mags or {})
@@ -2850,7 +2937,14 @@ class Combiner:
             p = self.center + (p - self.center) * (m / float(self.magnitude["ref"])) ** float(
                 self.magnitude.get("power", 0.5))
         p = min(0.999, max(0.001, p))
-        return p, {"z": round(z, 6), "features_present": present, "magnitude": m}
+        details = {"z": round(z, 6), "features_present": present, "magnitude": m}
+        if self.release_text_model is not None and release_text:
+            text_score = self.release_text_model.predict(release_text)
+            if text_score is not None:
+                w = self.release_text_model.blend_weight
+                p = min(0.999, max(0.001, (1 - w) * p + w * text_score))
+                details["release_text_score"] = text_score
+        return p, details
 
 
 _COMBINERS: dict[str, tuple[float, Combiner | None]] = {}
@@ -3097,7 +3191,8 @@ def _predict_with_combiner(event: dict, ticker: str, materials: str, bundle: obj
 
     options = option_stats_values(bundle)
     row = feature_row(answers, context.data, options, preview_answers=p_answers, has_preview=has_prev)
-    p, info = combiner.predict(row, magnitude_inputs(context.data, options))
+    release_text = release_text_document(bundle, ticker) if combiner.release_text_model is not None else ""
+    p, info = combiner.predict(row, magnitude_inputs(context.data, options), release_text=release_text)
     trace.pop("_context", None)
     trace.update(cutoff=context.cutoff, context=context.to_prompt(), context_data=context.data,
                  context_errors=context.errors, timings=context.timings,

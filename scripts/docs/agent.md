@@ -108,8 +108,8 @@ are tied to it; a combiner trained on another version is ignored (falls back to 
   `log_market_cap`, `skew_25d`, `has_options`). Features present on < 5 % of training rows are
   dropped. A missing value sits at the training mean (contributes 0).
 * Magnitude (`implied_move`, else `own_mean_abs_car`, `peer_mean_abs_car`, `vol_60d`, each
-  converted to the base measure's scale by a median ratio) has no direction, so it is not a
-  linear feature. It stretches the prediction away from the centre by `(m / m_ref) ** p`
+  converted to the base measure's scale by a median ratio) stretches the prediction away
+  from the centre by `(m / m_ref) ** p`
   (the official option-statistics notebook uses p = 0.5).
 * Cross-validation chooses three things together: the ridge penalty λ, the exponent p
   (0, 0.25, 0.5, 0.75, 1; 0 = no scaling) and how the weights meet the scaling —
@@ -118,6 +118,9 @@ are tied to it; a combiner trained on another version is ignored (falls back to 
   afterwards, the notebook's recipe). Joint fitting also gives high-magnitude events
   more pull on the weights, which can help or hurt, so the data decides. The live
   formula is the same either way: `0.5 + scale · g · z`, `g = (m / m_ref) ** p`.
+* `--extended-features` includes interactions between `overall_vs_note` and each release
+  score, plus log magnitudes. It compresses extreme continuous signals with `asinh`
+  using scales fitted on each training fold and saved with the final model.
 
 ## Commands
 
@@ -146,6 +149,22 @@ uv run python scripts/train_combiner.py --quarters 2025Q4,2026Q1,2026Q2,2026Q3 -
 # --holdout-limit 600 rows are no longer the 600 already paid for. Re-score those, free:
 uv run python scripts/train_combiner.py --quarters 2025Q4,2026Q1,2026Q2,2026Q3 --limit 600 \
     --holdout 2026Q4 --cv random --fit-only --holdout-from-cache
+# Model B with questionnaire interactions, log reaction magnitudes, and outlier compression.
+uv run python scripts/train_combiner.py \
+    --files scripts/data/archive/EARNINGS_RELEASE_{2025Q4,2026Q1,2026Q2,2026Q3,2026Q4}.jsonl.gz \
+    --limit 600 --holdout 2026Q4 --cv random --fit-only --holdout-from-cache \
+    --extended-features --lambdas 0.75 --powers 0.25 --magnitude-fit after \
+    --out scripts/data/model/combiner_b_extended.json
+# Add a TF-IDF ridge trained on the full historical release facts; reuse the Q4 questionnaires.
+uv run --with 'scipy>=1.14' --with scikit-learn python scripts/train_text_blend.py \
+    --combiner scripts/data/model/combiner_b_extended.json \
+    --train-files scripts/data/archive/EARNINGS_RELEASE_{2025Q4,2026Q1,2026Q2,2026Q3}.jsonl.gz \
+    --holdout-file scripts/data/archive/EARNINGS_RELEASE_2026Q4.jsonl.gz \
+    --out scripts/data/model/combiner_b_text_blend.json
+# every Q3 note (the only training quarter with notes), every Q4 event at the time of the run,
+# 600 from each older quarter; --quarter-limits overrides --limit per training quarter (0 = all)
+uv run python scripts/train_combiner.py --quarters 2025Q4,2026Q1,2026Q2,2026Q3 --limit 600 \
+    --quarter-limits 2026Q3=0 --holdout 2026Q4 --holdout-limit 0 --cv random
 uv run python scripts/train_combiner.py --no-questionnaire  # ablation: context numbers only
 # 3. upload the bundle (includes combiner.json)
 uv run modal volume put em-agent-store scripts/data/bundle /bundle --force

@@ -269,6 +269,14 @@ def test_option_stats_and_feature_row() -> None:
     assert row["q_overall"] == 2.0 and row["q_guidance_change"] is None
     assert row["abn_ret_20d"] == 0.05 and row["log_market_cap"] == pytest.approx(np.log(1e10))
     assert row["has_options"] == 1.0 and row["skew_25d"] is None
+    assert row["p_overall_x_q_overall"] is None
+    assert row["log_implied_move"] == pytest.approx(np.log(0.06))
+    assert row["log_vol_60d"] == pytest.approx(np.log(0.3))
+    with_preview = feature_row({"overall": 2.0}, {"vol_60d": 0.0}, opts,
+                               preview_answers={"overall_vs_note": -3.0})
+    assert with_preview["p_overall_x_q_overall"] == -6.0
+    assert with_preview["p_overall_x_q_guidance_change"] is None
+    assert with_preview["log_vol_60d"] is None
     assert feature_row(None, None, None)["has_options"] == 0.0
     mags = magnitude_inputs({"own_mean_abs_car": 0.04, "vol_60d": 0.3}, opts)
     assert mags == {"implied_move": 0.06, "own_mean_abs_car": 0.04, "peer_mean_abs_car": None, "vol_60d": 0.3}
@@ -369,6 +377,44 @@ def test_combiner_round_trip_and_validation(tmp_path) -> None:
     other = tmp_path / "ok.json"
     other.write_text(json.dumps(COMBINER.to_dict()))
     assert load_combiner(other) is not None
+
+
+def test_extended_combiner_reuses_training_compression_at_inference() -> None:
+    name = "abn_ret_20d"
+    values = np.array([-0.1, 0.01, 0.04, 0.3])
+    rows = [{"features": {name: v}, "mags": {}, "y": y, "s": 0.5, "quarter": "2026Q3"}
+            for v, y in zip(values, [0.1, 0.3, 0.6, 0.9])]
+    model = T.fit(rows, [name], 0.75, extended=True)
+    scale = np.quantile(np.abs(values), 0.9) / 3
+    transformed = np.arcsinh(values / scale)
+    assert model.compression_scales == pytest.approx({name: scale})
+    assert model.means == pytest.approx((transformed.mean(),))
+    assert model.stds == pytest.approx((transformed.std(),))
+
+    restored = Combiner.from_dict(json.loads(json.dumps(model.to_dict())))
+    expected_z = model.weights[0] * (np.arcsinh(0.8 / scale) - transformed.mean()) / transformed.std()
+    assert restored.linear({name: 0.8}) == pytest.approx((expected_z, 1))
+    assert restored.linear({name: None}) == (0.0, 0)
+    with pytest.raises(ValueError, match="compression scales"):
+        Combiner.from_dict(model.to_dict() | {"compression_scales": {name: 0.0}})
+
+
+def test_release_text_blend_round_trip() -> None:
+    bundle = {"items": [{"id": P.FACTS_ID, "content": ["WXYZ revenue revenue rose 12%. EPS was $1.00."]},
+                        {"id": P.PREVIEW_ID, "content": "Preview only."}]}
+    document = P.release_text_document(bundle, "WXYZ")
+    assert "wxyz" not in document and "preview" not in document
+    assert "pctnum" in document and "amountnum" in document
+
+    text = P.ReleaseTextModel({"revenue": (2.0, 0.2), "rose": (1.0, -0.1)}, 0.0, 1.0, 0.15)
+    params = COMBINER.to_dict() | {"release_text_model": text.to_dict()}
+    restored = Combiner.from_dict(json.loads(json.dumps(params)))
+    tfidf = np.array([2 * (1 + np.log(2)), 1])
+    text_score = 0.5 + (tfidf @ [0.2, -0.1]) / np.linalg.norm(tfidf)
+    p, trace = restored.predict({}, release_text=document)
+    assert trace["release_text_score"] == pytest.approx(text_score)
+    assert p == pytest.approx(.85 * .5 + .15 * text_score)
+    assert restored.predict({}, release_text="unknown")[0] == 0.5
 
 
 # -- training -----------------------------------------------------------------------
@@ -634,6 +680,37 @@ def test_a_grown_holdout_quarter_is_scored_on_the_events_already_paid_for(tmp_pa
     assert c.meta["holdout"]["n"] == 50
 
 
+def test_quarter_limits_override_the_limit_for_one_quarter(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(T, "MODEL_PATH", tmp_path / "model" / "combiner.json")
+    monkeypatch.setattr(T, "BUNDLE_COPY", tmp_path / "bundle" / "combiner.json")
+    monkeypatch.setenv("AGENT_STORE_DIR", str(tmp_path / "store"))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "")
+    monkeypatch.setenv("AGENT_ONLINE", "0")
+    monkeypatch.setenv("AGENT_USE_CALENDAR", "0")
+    files = []
+    for i, q in enumerate(("2026Q1", "2026Q2", "2026Q3")):
+        f = tmp_path / f"EARNINGS_RELEASE_{q}.jsonl.gz"
+        _archive_file(f, [(q, 90)], seed=i + 1)
+        files.append(f)
+
+    def fake_questionnaire(materials, ticker, settings, company_name=None):
+        guide = int(materials.split("GUIDE=")[1].split()[0])
+        return {k: None for k in QUESTION_KEYS} | {"guidance_change": float(guide), "overall": 0.0}
+
+    c = T.main(["--files", *map(str, files[:2]), "--offline", "--lambdas", "1", "--powers", "0",
+                "--limit", "40", "--quarter-limits", "2026Q2=0", "--out", str(tmp_path / "c.json")],
+               questionnaire_fn=fake_questionnaire)
+    assert c.meta["rows_per_quarter"] == {"2026Q1": 40, "2026Q2": 90}
+    assert T.parse_quarter_limits(" 2026Q3=0, 2025Q4=300 ") == {"2026Q3": 0, "2025Q4": 300}
+    for bad in ("2026Q3", "Q3=0", "2026Q3=all"):
+        with pytest.raises(SystemExit):
+            T.parse_quarter_limits(bad)
+    with pytest.raises(SystemExit):
+        T.main(["--files", *map(str, files), "--offline", "--holdout", "2026Q3", "--quarter-limits", "2026Q3=0"],
+               questionnaire_fn=fake_questionnaire)
+
+
 def test_training_asks_the_preview_questionnaire_only_where_there_is_a_note(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(T, "MODEL_PATH", tmp_path / "model" / "combiner.json")
@@ -702,24 +779,32 @@ class _Resp:
     def json(self) -> dict: return BUNDLE
 
 
-def _settings_with_combiner(tmp_path) -> AgentSettings:
+def _settings_with_combiner(tmp_path, combiner: Combiner = COMBINER) -> AgentSettings:
     path = tmp_path / "model" / "combiner.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(COMBINER.to_dict()))
+    path.write_text(json.dumps(combiner.to_dict()))
     return AgentSettings(deepseek_api_key="test", store_dir=tmp_path, online=False, use_calendar=False)
 
 
-def test_predict_uses_questionnaire_and_combiner(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("with_text", [False, True])
+def test_predict_uses_questionnaire_and_combiner(monkeypatch, tmp_path, with_text) -> None:
     monkeypatch.setattr(P.httpx, "get", lambda *a, **k: _Resp())
     monkeypatch.setattr(P, "run_questionnaire",
                         lambda materials, ticker, settings, company_name=None: {"overall": 4.0})
     monkeypatch.setattr(P, "_chain", lambda s: pytest.fail("the chain must not run"))
     monkeypatch.setattr(P, "start_langchain_install", lambda: pytest.fail("no pip install in combiner mode"))
-    preds, traces = P.predict_with_trace(EVENT, _settings_with_combiner(tmp_path))
+    params = COMBINER.to_dict()
     expected = COMBINER.predict({"q_overall": 4.0}, {"implied_move": 0.06})[0]
+    if with_text:
+        params["release_text_model"] = P.ReleaseTextModel({"guidance": (1.0, 0.2)}, 0, 1, .15).to_dict()
+        expected = .85 * expected + .15 * .7
+    model = Combiner.from_dict(params)
+    preds, traces = P.predict_with_trace(EVENT, _settings_with_combiner(tmp_path, model))
     assert preds == [{"identifier_value": "AAA", "predicted_percentile": pytest.approx(expected)}]
     assert traces[0]["mode"] == "combiner" and traces[0]["questionnaire"] == {"overall": 4.0}
     assert traces[0]["combiner"]["magnitude"] == 0.06 and "_context" not in traces[0]
+    if with_text:
+        assert traces[0]["combiner"]["release_text_score"] == pytest.approx(.7)
 
 
 def test_predict_keeps_the_combiner_when_the_questionnaire_fails(monkeypatch, tmp_path) -> None:
