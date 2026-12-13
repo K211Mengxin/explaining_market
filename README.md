@@ -92,11 +92,14 @@ the two placeholder lines:
 cp .env.example .env
 ```
 
-That's the whole secret setup — Modal reads `.env` automatically at deploy time, so
-there's no command to run. (`.env` is gitignored; never commit it. Add
-`OPENAI_API_KEY` here too if you want real LLM predictions instead of the baseline.)
+Modal reads `.env` automatically at deploy time. Set `DEEPSEEK_API_KEY` to enable
+the prediction model. Keep `.env` local to the machine you deploy from.
 
 ### 4. Deploy
+
+From a GitHub checkout, run the deploy command at the repository root. Modal
+packages `models/combiner.json` with the webhook worker. You can upload additional
+historical data to a Modal Volume for the context features. [Agent setup](scripts/docs/agent.md)
 
 ```bash
 uv run modal deploy modal_app.py
@@ -138,10 +141,9 @@ def predict(event: dict) -> list[dict]:
 asset's next-day abnormal (market-adjusted) return will rank across **all of the
 quarter's event outcomes**: 0 = the quarter's most negative reaction, 0.50 =
 median, 1 = its most positive. It's a cross-sectional rank across the quarter's
-events, *not* a percentile within the asset's own history. The default
-implementation asks an OpenAI model for a calibrated percentile; with no
-`OPENAI_API_KEY` set it returns `0.5` so the round-trip works before you plug in
-your real model.
+events, *not* a percentile within the asset's own history. The prediction agent
+uses DeepSeek and the trained combiner to estimate that percentile. With an
+empty `DEEPSEEK_API_KEY`, it returns `0.5` so you can test the round-trip.
 
 Re-deploy after editing:
 

@@ -234,7 +234,7 @@ def format_materials(bundle: object, preview_max_chars: int = PREVIEW_MAX_CHARS,
 #   EM_API_KEY / EM_API_BASE_URL   competition API (archive, calendar)
 #   AGENT_USE_COMBINER      1 (default) / 0: questionnaire + trained combiner (section 13)
 #                           when a combiner file exists; else the single-score chain
-#   AGENT_COMBINER          path of combiner.json (default <store>/model/combiner.json)
+#   AGENT_COMBINER          override the store model or the model packaged with Modal
 #   AGENT_Q_SAMPLES         questionnaire calls averaged per event (default 1); keep it
 #                           equal to the value used when training the combiner
 #   AGENT_Q_THINKING        off (default) / low / high / max: DeepSeek's thinking mode for the
@@ -327,14 +327,20 @@ class AgentSettings:
     em_api_base_url: str = "https://api.explainingmarkets.ai/v1"
 
     use_combiner: bool = True
-    combiner_path: Path | None = None   # None -> <store_dir>/model/combiner.json
+    combiner_path: Path | None = None
     questionnaire_samples: int = 1
     questionnaire_timeout_s: float = 60.0
     questionnaire_thinking: str = "off"   # off / low / high / max
 
     @property
     def combiner_file(self) -> Path:
-        return self.combiner_path or self.store_dir / "model" / "combiner.json"
+        if self.combiner_path is not None:
+            return self.combiner_path
+        store_model = self.store_dir / "model" / "combiner.json"
+        packaged_model = _REPO_ROOT / "models" / "combiner.json"
+        if not store_model.is_file() and _on_modal() and packaged_model.is_file():
+            return packaged_model
+        return store_model
 
     @classmethod
     def from_env(cls) -> AgentSettings:

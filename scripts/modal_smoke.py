@@ -30,6 +30,7 @@ IMAGE = (  # == modal_app.image
     modal.Image.debian_slim()
     .pip_install("fastapi[standard]", "httpx", "openai", "pydantic")
     .add_local_python_source("explaining_markets", "predict")
+    .add_local_file(ROOT / "models" / "combiner.json", "/root/models/combiner.json")
 )
 SECRETS = [modal.Secret.from_dotenv(ROOT)]  # == modal_app.secrets (your .env)
 

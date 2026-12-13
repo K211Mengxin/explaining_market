@@ -379,6 +379,22 @@ def test_combiner_round_trip_and_validation(tmp_path) -> None:
     assert load_combiner(other) is not None
 
 
+def test_packaged_combiner_loads_on_modal_without_a_volume(monkeypatch, tmp_path) -> None:
+    def missing_volume(self, name):
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr(P, "_on_modal", lambda: True)
+    monkeypatch.setattr(P.Store, "sync_from_volume", missing_volume)
+    settings = AgentSettings(deepseek_api_key="test-key", store_dir=tmp_path)
+    assert settings.combiner_file == ROOT / "models" / "combiner.json"
+    assert P._active_combiner(settings) is not None
+
+    store_model = tmp_path / "model" / "combiner.json"
+    store_model.parent.mkdir()
+    store_model.write_text(json.dumps(COMBINER.to_dict()))
+    assert settings.combiner_file == store_model
+
+
 def test_extended_combiner_reuses_training_compression_at_inference() -> None:
     name = "abn_ret_20d"
     values = np.array([-0.1, 0.01, 0.04, 0.3])

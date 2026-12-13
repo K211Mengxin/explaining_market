@@ -1,7 +1,8 @@
 # The prediction agent (all in predict.py)
 
-Only `predict.py` differs from the official starter. `modal_app.py`, `pyproject.toml`,
-`uv.lock` and the tests are untouched; everything else lives in `scripts/`.
+`predict.py` runs the prediction pipeline. The webhook deployment in `modal_app.py`
+ships `models/combiner.json` from the repository. Training and data preparation
+live in `scripts/`.
 
 ## Two modes
 
@@ -123,6 +124,12 @@ are tied to it; a combiner trained on another version is ignored (falls back to 
   using scales fitted on each training fold and saved with the final model.
 
 ## Commands
+
+To deploy from a GitHub checkout, set the credentials in `.env` and run
+`uv run modal deploy modal_app.py`. On Modal, the packaged model is used when the
+store has no model. To publish a newly trained default, copy `scripts/data/model/combiner.json`
+to `models/combiner.json` and commit it. The commands below build the optional data
+store and train or evaluate models.
 
 ```bash
 # 1. build the store and the deploy bundle (weekly; daily keeps prices fresher)

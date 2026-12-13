@@ -36,6 +36,8 @@ scope) to inject them correctly — otherwise it treats `request` as a query
 parameter and rejects every delivery with 422.
 """
 
+from pathlib import Path
+
 import modal
 
 app = modal.App("explaining-markets-starter")
@@ -44,6 +46,10 @@ image = (
     modal.Image.debian_slim()
     .pip_install("fastapi[standard]", "httpx", "openai", "pydantic")
     .add_local_python_source("explaining_markets", "predict")
+    .add_local_file(
+        Path(__file__).resolve().parent / "models" / "combiner.json",
+        "/root/models/combiner.json",
+    )
 )
 
 # Distributed key-value store for idempotency, keyed on the Webhook-Id header.
