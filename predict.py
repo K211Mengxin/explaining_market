@@ -461,7 +461,10 @@ class Store:
                 if base in BUNDLE_FILES and (base not in found or "bundle/" in path):
                     found[base] = path
             if "manifest.json" not in found:
-                return "no bundle in volume"
+                if "combiner.json" not in found:
+                    return "no bundle in volume"
+                # Training can produce a deployable model without building the data store.
+                found = {"combiner.json": found["combiner.json"]}
             built_ts = time.time()
             for base in ["manifest.json", *[b for b in BUNDLE_FILES if b != "manifest.json"]]:
                 if base not in found:

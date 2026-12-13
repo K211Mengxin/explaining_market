@@ -166,8 +166,10 @@ uv run --with 'scipy>=1.14' --with scikit-learn python scripts/train_text_blend.
 uv run python scripts/train_combiner.py --quarters 2025Q4,2026Q1,2026Q2,2026Q3 --limit 600 \
     --quarter-limits 2026Q3=0 --holdout 2026Q4 --holdout-limit 0 --cv random
 uv run python scripts/train_combiner.py --no-questionnaire  # ablation: context numbers only
-# 3. upload the bundle (includes combiner.json)
+# 3. upload the full bundle after building the store
 uv run modal volume put em-agent-store scripts/data/bundle /bundle --force
+# If you only have the trained model, upload it directly.
+uv run modal volume put em-agent-store scripts/data/bundle/combiner.json /bundle/combiner.json --force
 # 4. one event, every stage printed
 uv run python scripts/debug_predict.py --ticker ADSK
 # 5. backtest / ablations (same --seed = same events). A quarter the combiner was trained

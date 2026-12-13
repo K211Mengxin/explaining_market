@@ -357,6 +357,24 @@ def test_store_syncs_the_bundle_from_a_modal_volume(monkeypatch, tmp_path) -> No
     assert Store(tmp_path / "run").sync_from_volume("x") == "cached"
 
 
+def test_store_syncs_a_standalone_combiner_from_a_modal_volume(monkeypatch, tmp_path) -> None:
+    import types
+
+    model_path = "bundle/combiner.json"
+    model = b'{"format": 1}'
+    volume = types.SimpleNamespace(
+        listdir=lambda *args, **kwargs: [types.SimpleNamespace(path=model_path)],
+        read_file=lambda path: iter({model_path: [model]}[path]),
+    )
+    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace(
+        Volume=types.SimpleNamespace(from_name=lambda name: volume),
+    ))
+
+    store = Store(tmp_path)
+    assert store.sync_from_volume("em-agent-store") == "synced 1 files"
+    assert store.path("model", "combiner.json").read_bytes() == model
+
+
 def test_openai_fallback_chain_uses_the_same_prompt(monkeypatch) -> None:
     import types
 
